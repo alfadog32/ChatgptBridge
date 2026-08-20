@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Codex Voice Bridge</title>
+  <style>
+    :root { font-family: Inter, Segoe UI, Arial, sans-serif; color-scheme: dark; }
+    body { margin: 0; min-height: 100vh; background: #111; color: #f4f4f4; display: grid; place-items: center; }
+    main { width: min(920px, calc(100vw - 32px)); padding: 24px; }
+    .panel { border: 1px solid #444; border-radius: 18px; padding: 22px; background: #1a1a1a; }
+    h1 { margin: 0 0 8px; font-size: 28px; }
+    .meta { color: #bbb; font-size: 13px; overflow-wrap: anywhere; }
+    .status { margin: 18px 0; padding: 12px; border: 1px solid #444; border-radius: 10px; }
+    textarea { width: 100%; min-height: 100px; box-sizing: border-box; resize: vertical; padding: 12px; border-radius: 10px; border: 1px solid #555; background: #0d0d0d; color: #fff; font: inherit; }
+    .row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
+    button, select { padding: 11px 15px; border-radius: 10px; border: 1px solid #666; background: #272727; color: #fff; font: inherit; cursor: pointer; }
+    button:disabled { cursor: not-allowed; opacity: .5; }
+    #mic.recording { outline: 3px solid #aaa; }
+    #transcript, #output, #events { white-space: pre-wrap; overflow-wrap: anywhere; }
+    #output { min-height: 100px; margin-top: 16px; padding: 14px; border-radius: 10px; background: #0d0d0d; }
+    #events { max-height: 180px; overflow: auto; font: 12px Consolas, monospace; color: #bbb; }
+    .approval { border: 1px solid #888; border-radius: 12px; padding: 14px; margin-top: 16px; }
+    .approval pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+    .hidden { display: none; }
+    label { display: inline-flex; align-items: center; gap: 8px; }
+  </style>
+</head>
+<body>
+<main>
+  <section class="panel">
+    <h1>Codex Voice Bridge</h1>
+    <div class="meta" id="meta">Connecting…</div>
+    <div class="status" id="status">Starting…</div>
+
+    <textarea id="prompt" placeholder="Speak or type a prompt. Start with a harmless read-only test."></textarea>
+
+    <div class="row">
+      <button id="mic">Hold to talk</button>
+      <button id="send">Send prompt</button>
+      <button id="interrupt">Interrupt</button>
+      <select id="mode" aria-label="Permission mode">
+        <option value="read">Read-only turn</option>
+        <option value="write">Workspace-write turn</option>
+      </select>
+      <label><input id="speak" type="checkbox" checked> Speak final answer</label>
+    </div>
+
+    <div id="approval" class="approval hidden">
+      <strong>Codex requests approval</strong>
+      <pre id="approvalText"></pre>
+      <div class="row">
+        <button data-decision="accept">Approve once</button>
+        <button data-decision="acceptForSession">Approve for session</button>
+        <button data-decision="decline">Decline</button>
+        <button data-decision="cancel">Cancel task</button>
+      </div>
+    </div>
+
+    <h2>Codex response</h2>
+    <div id="output"></div>
+
+    <details>
+      <summary>Technical events</summary>
+      <div id="events"></div>
+    </details>
+  </section>
+</main>
+<script>
+(() => {
+  const statusEl = document.querySelector('#status');
+  const metaEl = document.querySelector('#meta');
+  const promptEl = document.querySelector('#prompt');
+  const micButton = document.querySelector('#mic');
+  const sendButton = document.querySelector('#send');
+  const interruptButton = document.querySelector('#interrupt');
+  const modeEl = document.querySelector('#mode');
+  const speakEl = document.querySelector('#speak');
+  const outputEl = document.querySelector('#output');
+  const eventsEl = document.querySelector('#events');
+  const approvalEl = document.querySelector('#approval');
+  const approvalTextEl = document.querySelector('#approvalText');
+
+  let socket;
+  let recognition;
+  let pendingApprovalId = null;
+  let working = false;
+
+  const log = (text) => {
+    eventsEl.textContent += `${new Date().toLocaleTimeString()} ${text}\n`;
+    eventsEl.scrollTop = eventsEl.scrollHeight;
+  };
+
+  const setWorking = (value) => {
+    working = value;
+    sendButton.disabled = value;
+    micButton.disabled = value;
+    interruptButton.disabled = !value;
+  };
+
+  const speak = (text) => {
+    if (!speakEl.checked || !text || !('speechSynthesis' in window)) return;
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.rate = 1;
+    window.speechSynthesis.speak(utterance);
+  };
+
+  const connect = () => {
+    socket = new WebSocket(`ws://${location.host}/ui`);
+    socket.addEventListener('open', () => {
+      statusEl.textContent = 'Connected. Ready for a spoken or typed prompt.';
+      log('Browser connected to local bridge.');
+    });
+    socket.addEventListener('close', () => {
+      statusEl.textContent = 'Disconnected. Restarting connection…';
+      setWorking(false);
+      setTimeout(connect, 1500);
+    });
+    socket.addEventListener('message', (event) => {
+      const message = JSON.parse(event.data);
+
+      if (message.type === 'hello') {
+        metaEl.textContent = `Thread ${message.threadId} · Workspace ${message.workspace}`;
+        setWorking(Boolean(message.activeTurnId));
+        return;
+      }
+      if (message.type === 'turnStarted' || (message.type === 'status' && message.status === 'working')) {
+        outputEl.textContent = '';
+        statusEl.textContent = 'Codex is working…';
+        setWorking(true);
+        return;
+      }
+      if (message.type === 'assistantDelta') {
+        outputEl.textContent += message.delta || '';
+        return;
+      }
+      if (message.type === 'turnCompleted') {
+        statusEl.textContent = `Turn ${message.status}.`;
+        setWorking(false);
+        if (message.error) log(`Turn error: ${JSON.stringify(message.error)}`);
+        speak(message.text || outputEl.textContent);
+        return;
+      }
+      if (message.type === 'approvalRequested') {
+        pendingApprovalId = message.requestId;
+        approvalEl.classList.remove('hidden');
+        approvalTextEl.textContent = JSON.stringify({ method: message.method, ...message.params }, null, 2);
+        statusEl.textContent = 'Codex is waiting for your approval.';
+        return;
+      }
+      if (message.type === 'approvalResolved') {
+        pendingApprovalId = null;
+        approvalEl.classList.add('hidden');
+        approvalTextEl.textContent = '';
+        statusEl.textContent = `Approval decision sent: ${message.decision}`;
+        return;
+      }
+      if (message.type === 'commandOutput') {
+        log(`command: ${message.delta || ''}`);
+        return;
+      }
+      if (message.type === 'serverNotice' || message.type === 'fatal' || message.type === 'error') {
+        const text = message.message || JSON.stringify(message.params || message);
+        statusEl.textContent = text;
+        log(text);
+        return;
+      }
+      if (message.type === 'item') {
+        const item = message.item || {};
+        log(`${message.method}: ${item.type || 'item'} ${item.status || ''}`);
+      }
+    });
+  };
+
+  const sendPrompt = () => {
+    const text = promptEl.value.trim();
+    if (!text || working || !socket || socket.readyState !== WebSocket.OPEN) return;
+    socket.send(JSON.stringify({ type: 'prompt', text, mode: modeEl.value }));
+  };
+
+  sendButton.addEventListener('click', sendPrompt);
+  promptEl.addEventListener('keydown', (event) => {
+    if (event.ctrlKey && event.key === 'Enter') sendPrompt();
+  });
+  interruptButton.addEventListener('click', () => {
+    socket?.send(JSON.stringify({ type: 'interrupt' }));
+  });
+
+  approvalEl.addEventListener('click', (event) => {
+    const decision = event.target?.dataset?.decision;
+    if (!decision || pendingApprovalId === null) return;
+    socket.send(JSON.stringify({ type: 'approval', requestId: pendingApprovalId, decision }));
+  });
+
+  const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!Recognition) {
+    micButton.disabled = true;
+    micButton.textContent = 'Speech recognition unavailable';
+    log('Use current Chrome or Edge for browser speech recognition.');
+  } else {
+    recognition = new Recognition();
+    recognition.lang = 'en-US';
+    recognition.interimResults = true;
+    recognition.continuous = false;
+
+    recognition.addEventListener('start', () => {
+      micButton.classList.add('recording');
+      micButton.textContent = 'Listening… release to send';
+      statusEl.textContent = 'Listening…';
+    });
+    recognition.addEventListener('result', (event) => {
+      let finalText = '';
+      let interimText = '';
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const text = event.results[i][0].transcript;
+        if (event.results[i].isFinal) finalText += text;
+        else interimText += text;
+      }
+      promptEl.value = `${finalText || interimText}`.trim();
+    });
+    recognition.addEventListener('end', () => {
+      micButton.classList.remove('recording');
+      micButton.textContent = 'Hold to talk';
+      if (promptEl.value.trim() && !working) sendPrompt();
+    });
+    recognition.addEventListener('error', (event) => {
+      micButton.classList.remove('recording');
+      micButton.textContent = 'Hold to talk';
+      statusEl.textContent = `Microphone error: ${event.error}`;
+    });
+
+    micButton.addEventListener('pointerdown', (event) => {
+      event.preventDefault();
+      if (!working) recognition.start();
+    });
+    const stopRecognition = (event) => {
+      event.preventDefault();
+      try { recognition.stop(); } catch {}
+    };
+    micButton.addEventListener('pointerup', stopRecognition);
+    micButton.addEventListener('pointercancel', stopRecognition);
+    micButton.addEventListener('pointerleave', (event) => {
+      if (event.buttons) stopRecognition(event);
+    });
+  }
+
+  setWorking(false);
+  connect();
+})();
+</script>
+</body>
+</html>
